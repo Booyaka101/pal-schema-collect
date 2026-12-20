@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, existsSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, existsSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import {
@@ -11,8 +11,10 @@ import {
 import { applySubmission } from './indexes.mjs';
 import { convertRawToRegistry } from './convert.mjs';
 import { GitHubApi, resolveToken, gitBlobSha, decodeContent } from './github.mjs';
+import { loadSnapshot, diffSnapshots, buildHubPrPayload } from './snapshot.mjs';
 
 const BRANCH_PREFIX = 'schema-submission-';
+const SNAPSHOT_BRANCH_PREFIX = 'snapshot-diff-';
 
 function loadRefSources(dir) {
   const sources = {};
@@ -89,6 +91,72 @@ async function resolveRegistry(api, defaultBranch, pathOverride) {
     return { registryPath: `schemas/${dirName}`, listing: Array.isArray(listing) ? listing : [] };
   }
   return { registryPath: 'schemas', listing: top };
+}
+
+async function prepareWriteRepo(api, repoInfo, repo, defaultBranch) {
+  if (repoInfo.permissions?.push) {
+    return { writeRepo: repo, headOwner: null, writePath: (sub) => `/repos/${repo}${sub}` };
+  }
+  const user = await api.get('/user');
+  console.log(`No push access to ${repo} as @${user.login} - submitting via a fork`);
+  const fork = await api.req('POST', api.repoPath('/forks'));
+  const writeRepo = fork.full_name;
+  const headOwner = fork.owner.login;
+  let forkRef = null;
+  for (let i = 0; i < 20 && !forkRef; i++) {
+    if (i > 0) await new Promise((resolve) => setTimeout(resolve, 1500));
+    forkRef = await api
+      .get(`/repos/${writeRepo}/git/ref/heads/${encodeURIComponent(defaultBranch)}`, { allow404: true })
+      .catch(() => null);
+  }
+  if (!forkRef) {
+    console.error(`error: fork ${writeRepo} is not ready yet - re-run in a minute`);
+    return null;
+  }
+  try {
+    await api.req('POST', `/repos/${writeRepo}/merge-upstream`, { branch: defaultBranch });
+  } catch (e) {
+    console.error(
+      `error: could not sync ${writeRepo} with ${repo}: ${e.message}\n` +
+        'Sync (or delete) the fork on GitHub, then re-run.'
+    );
+    return null;
+  }
+  console.log(`Fork ready: ${writeRepo} (synced with ${repo})`);
+  return { writeRepo, headOwner, writePath: (sub) => `/repos/${writeRepo}${sub}` };
+}
+
+/** Create one atomic commit with all payload files on a new branch via Git Data API. */
+async function createAtomicCommit(api, writePath, baseSha, branch, files, message) {
+  const baseCommit = await api.get(writePath(`/git/commits/${baseSha}`));
+  const baseTreeSha = baseCommit.tree.sha;
+  const treeEntries = [];
+  for (const file of files) {
+    const blob = await api.req('POST', writePath('/git/blobs'), {
+      content: Buffer.from(file.content, 'utf8').toString('base64'),
+      encoding: 'base64',
+    });
+    treeEntries.push({
+      path: file.path,
+      mode: '100644',
+      type: 'blob',
+      sha: blob.sha,
+    });
+  }
+  const tree = await api.req('POST', writePath('/git/trees'), {
+    base_tree: baseTreeSha,
+    tree: treeEntries,
+  });
+  const commit = await api.req('POST', writePath('/git/commits'), {
+    message,
+    tree: tree.sha,
+    parents: [baseSha],
+  });
+  await api.req('POST', writePath('/git/refs'), {
+    ref: `refs/heads/${branch}`,
+    sha: commit.sha,
+  });
+  return commit.sha;
 }
 
 /** @returns {Promise<number>} process exit code */
@@ -200,40 +268,9 @@ export async function collect(opts) {
 
   // Without push access to the registry (the usual case for community
   // submissions), branch on an automatic fork instead and open a cross-repo PR.
-  let writeRepo = opts.repo;
-  let headOwner = null;
-  if (!repoInfo.permissions?.push) {
-    const user = await api.get('/user');
-    console.log(`No push access to ${opts.repo} as @${user.login} — submitting via a fork`);
-    const fork = await api.req('POST', api.repoPath('/forks'));
-    writeRepo = fork.full_name;
-    headOwner = fork.owner.login;
-    // Forking is asynchronous; a brand-new fork 404s until GitHub finishes it.
-    let forkRef = null;
-    for (let i = 0; i < 20 && !forkRef; i++) {
-      if (i > 0) await new Promise((resolve) => setTimeout(resolve, 1500));
-      forkRef = await api
-        .get(`/repos/${writeRepo}/git/ref/heads/${encodeURIComponent(defaultBranch)}`, { allow404: true })
-        .catch(() => null);
-    }
-    if (!forkRef) {
-      console.error(`error: fork ${writeRepo} is not ready yet — re-run in a minute`);
-      return 1;
-    }
-    // Sync the fork so the branch (and the diff we computed against upstream)
-    // is based on the registry's current default branch.
-    try {
-      await api.req('POST', `/repos/${writeRepo}/merge-upstream`, { branch: defaultBranch });
-    } catch (e) {
-      console.error(
-        `error: could not sync ${writeRepo} with ${opts.repo}: ${e.message}\n` +
-          `Sync (or delete) the fork on GitHub, then re-run.`
-      );
-      return 1;
-    }
-    console.log(`Fork ready: ${writeRepo} (synced with ${opts.repo})`);
-  }
-  const writePath = (sub) => `/repos/${writeRepo}${sub}`;
+  const target = await prepareWriteRepo(api, repoInfo, opts.repo, defaultBranch);
+  if (!target) return 1;
+  const { writeRepo, headOwner, writePath } = target;
 
   const baseRef = await api.get(writePath(`/git/ref/heads/${encodeURIComponent(defaultBranch)}`));
   const ts = new Date().toISOString().replace(/\D/g, '').slice(0, 14);
@@ -302,6 +339,168 @@ export async function collect(opts) {
         ? ['', 'Also updates `index.json` so the catalog stays in sync.']
         : []),
     ].join('\n'),
+  });
+  console.log(`PR created: ${pr.html_url}`);
+  return 0;
+}
+
+/**
+ * Ingest two UE4SS 4.0.0 Header Dump / .usmap / JSON snapshots pinned to Steam
+ * buildid, compute structured struct/property/enum/DataTable deltas, and emit
+ * an atomic PR-ready diff payload for palschema-hub.
+ * @returns {Promise<number>} process exit code
+ */
+export async function snapshotDiff(opts) {
+  let fromSnap;
+  let toSnap;
+  try {
+    fromSnap = loadSnapshot(opts.from, {
+      buildid: opts.fromBuildid,
+      version: opts.fromVersion,
+      manifest: opts.fromManifest,
+      ue4ssVersion: opts.ue4ssVersion,
+      tableMap: opts.tableMap,
+    });
+    toSnap = loadSnapshot(opts.to, {
+      buildid: opts.toBuildid,
+      version: opts.toVersion,
+      manifest: opts.toManifest,
+      ue4ssVersion: opts.ue4ssVersion,
+      tableMap: opts.tableMap,
+    });
+  } catch (e) {
+    console.error(`error: ${e.message}`);
+    return 1;
+  }
+
+  const diff = diffSnapshots(fromSnap, toSnap);
+  const payload = buildHubPrPayload(fromSnap, toSnap, diff, { nowIso: opts.nowIso });
+
+  if (opts.out) {
+    for (const file of payload.files) {
+      const dest = path.join(opts.out, ...file.path.split('/'));
+      mkdirSync(path.dirname(dest), { recursive: true });
+      writeFileSync(dest, file.content, 'utf8');
+    }
+    const manifestPath = path.join(opts.out, 'payload.json');
+    mkdirSync(opts.out, { recursive: true });
+    writeFileSync(
+      manifestPath,
+      JSON.stringify(
+        {
+          pair: payload.pair,
+          from: diff.from,
+          to: diff.to,
+          summary: diff.summary,
+          hasChanges: diff.hasChanges,
+          commitMessage: payload.commitMessage,
+          prTitle: payload.prTitle,
+          files: payload.files.map((f) => f.path),
+        },
+        null,
+        2
+      ) + '\n',
+      'utf8'
+    );
+  }
+
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        {
+          pair: payload.pair,
+          from: diff.from,
+          to: diff.to,
+          summary: diff.summary,
+          hasChanges: diff.hasChanges,
+          commitMessage: payload.commitMessage,
+          prTitle: payload.prTitle,
+          files: payload.files.map((f) => f.path),
+          diff,
+        },
+        null,
+        2
+      )
+    );
+  } else {
+    console.log(
+      `Snapshot diff ${payload.pair}: ${diff.from.sourceKind} (build ${diff.from.buildid ?? 'unpinned'}) -> ` +
+        `${diff.to.sourceKind} (build ${diff.to.buildid ?? 'unpinned'})`
+    );
+    console.log(`Summary: ${diff.summary}`);
+    for (const file of payload.files) {
+      console.log(`  payload: ${file.path} (${Buffer.byteLength(file.content, 'utf8')} bytes)`);
+    }
+    if (opts.out) {
+      console.log(`Wrote atomic payload to ${opts.out}`);
+    }
+  }
+
+  if (!opts.submit) {
+    if (!opts.json) {
+      console.log(
+        diff.hasChanges
+          ? 'Dry run: pass --submit to open an atomic PR against palschema-hub.'
+          : 'Dry run: no schema changes detected.'
+      );
+    }
+    return 0;
+  }
+
+  if (!toSnap.buildid) {
+    console.error(
+      'error: --submit requires a pinned Steam buildid for --to (pass --to-buildid <id> or --to-manifest <appmanifest_1623730.acf>).'
+    );
+    return 1;
+  }
+
+  if (!diff.hasChanges && !opts.force) {
+    if (!opts.json) console.log('No schema changes to submit.');
+    return 0;
+  }
+
+  // --- network starts here ---
+  const repo = opts.repo || 'Booyaka101/palschema-hub';
+  const api = new GitHubApi(repo, resolveToken(opts.token));
+  if (!api.token) {
+    console.error(
+      'error: --submit needs a GitHub token. Pass --token, set GH_TOKEN / GITHUB_TOKEN, or log in with `gh auth login`.'
+    );
+    return 1;
+  }
+
+  const repoInfo = await api.get(api.repoPath(''));
+  const defaultBranch = repoInfo.default_branch;
+  const pairPrefix = `${SNAPSHOT_BRANCH_PREFIX}${payload.pair}-`;
+  const openPrs = await api.get(api.repoPath(`/pulls?state=open&base=${defaultBranch}&per_page=100`));
+  const duplicate = openPrs.find((pr) => pr.head?.ref?.startsWith(pairPrefix));
+  if (duplicate) {
+    console.log(`Snapshot diff already pending in PR #${duplicate.number}: ${duplicate.html_url}`);
+    return 0;
+  }
+
+  const target = await prepareWriteRepo(api, repoInfo, repo, defaultBranch);
+  if (!target) return 1;
+  const { writeRepo, headOwner, writePath } = target;
+
+  const baseRef = await api.get(writePath(`/git/ref/heads/${encodeURIComponent(defaultBranch)}`));
+  const ts = new Date().toISOString().replace(/\D/g, '').slice(0, 14);
+  const branch = `${pairPrefix}${ts}-${randomBytes(2).toString('hex')}`;
+  const commitSha = await createAtomicCommit(
+    api,
+    writePath,
+    baseRef.object.sha,
+    branch,
+    payload.files,
+    payload.commitMessage
+  );
+  console.log(`Created atomic commit ${commitSha.slice(0, 7)} on branch ${branch}${headOwner ? ` (${writeRepo})` : ''}`);
+
+  const pr = await api.req('POST', api.repoPath('/pulls'), {
+    title: payload.prTitle,
+    head: headOwner ? `${headOwner}:${branch}` : branch,
+    base: defaultBranch,
+    body: payload.prBody,
   });
   console.log(`PR created: ${pr.html_url}`);
   return 0;
