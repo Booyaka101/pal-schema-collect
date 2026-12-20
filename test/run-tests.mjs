@@ -5,13 +5,22 @@
 
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspectSchema, normalizeContent, jsonDeepEqual } from '../src/validate.mjs';
 import { convertRawToRegistry } from '../src/convert.mjs';
 import { gitBlobSha } from '../src/github.mjs';
 import { parseSchemaMeta, applySubmission } from '../src/indexes.mjs';
+import {
+  parseSteamManifest,
+  parseUsmapBuffer,
+  loadSnapshot,
+  diffSnapshots,
+  buildHubPrPayload,
+  renderDiffMarkdown,
+} from '../src/snapshot.mjs';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const fx = (...p) => path.join(root, 'test', 'fixtures', ...p);
@@ -313,6 +322,360 @@ console.log('mock api: full submit flow');
   check('mock fork-pending: dedups against open fork PR, exit 0', r.code === 0 && r.stdout.includes('already pending in PR #5'), r.all);
   check('mock fork-pending: nothing written, no fork created', puts.length === 0 && posts.length === 0, JSON.stringify({ puts, posts: posts.map((p) => p.path) }));
   server.close();
+}
+
+// Helper to synthesize a valid uncompressed UE5 .usmap v4 buffer for unit tests.
+function buildSyntheticUsmap({ enums = [], structs = [] }) {
+  const names = [];
+  const nameIdx = (s) => {
+    if (s == null) return -1;
+    let i = names.indexOf(s);
+    if (i < 0) {
+      i = names.length;
+      names.push(s);
+    }
+    return i;
+  };
+  for (const e of enums) {
+    nameIdx(e.name);
+    for (const m of e.values) nameIdx(m.name);
+  }
+  const collectTypeNames = (t) => {
+    if (t.enum) nameIdx(t.enum);
+    if (t.struct) nameIdx(t.struct);
+    if (t.inner) collectTypeNames(t.inner);
+    if (t.value) collectTypeNames(t.value);
+  };
+  for (const s of structs) {
+    nameIdx(s.name);
+    if (s.super) nameIdx(s.super);
+    for (const p of s.props) {
+      nameIdx(p.name);
+      collectTypeNames(p);
+    }
+  }
+
+  const TYPE_IDS = {
+    ByteProperty: 0, BoolProperty: 1, IntProperty: 2, FloatProperty: 3, ObjectProperty: 4,
+    NameProperty: 5, DoubleProperty: 7, ArrayProperty: 8, StructProperty: 9, StrProperty: 10,
+    MapProperty: 24, SetProperty: 25, EnumProperty: 26,
+  };
+  const parts = [];
+  const u8 = (v) => { const b = Buffer.alloc(1); b[0] = v; parts.push(b); };
+  const u16 = (v) => { const b = Buffer.alloc(2); b.writeUInt16LE(v, 0); parts.push(b); };
+  const i32 = (v) => { const b = Buffer.alloc(4); b.writeInt32LE(v, 0); parts.push(b); };
+  const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v, 0); parts.push(b); };
+  const i64 = (v) => { const b = Buffer.alloc(8); b.writeBigInt64LE(BigInt(v), 0); parts.push(b); };
+  const writeType = (t) => {
+    u8(TYPE_IDS[t.type]);
+    if (t.type === 'EnumProperty') { writeType(t.inner); i32(nameIdx(t.enum)); }
+    else if (t.type === 'StructProperty') i32(nameIdx(t.struct));
+    else if (t.type === 'ArrayProperty' || t.type === 'SetProperty') writeType(t.inner);
+    else if (t.type === 'MapProperty') { writeType(t.inner); writeType(t.value); }
+  };
+
+  u16(0x30c4); // magic
+  u8(4); // version 4 (LongFName + LargeEnums)
+  i32(0); // hasVersioning = false
+  u8(0); // compression = none
+  u32(0); // comp size
+  u32(0); // decomp size
+
+  u32(names.length);
+  for (const n of names) {
+    const nb = Buffer.from(n, 'utf8');
+    u16(nb.length);
+    parts.push(nb);
+  }
+
+  u32(enums.length);
+  for (const e of enums) {
+    i32(nameIdx(e.name));
+    u16(e.values.length);
+    for (const m of e.values) {
+      i64(m.value);
+      i32(nameIdx(m.name));
+    }
+  }
+
+  u32(structs.length);
+  for (const s of structs) {
+    i32(nameIdx(s.name));
+    i32(nameIdx(s.super ?? null));
+    u16(s.propCount ?? s.props.length);
+    u16(s.props.length);
+    for (const p of s.props) {
+      u16(p.index);
+      u8(p.arraySize ?? 1);
+      i32(nameIdx(p.name));
+      writeType(p);
+    }
+  }
+  return Buffer.concat(parts);
+}
+
+// ---------- unit + CLI: snapshot-diff ----------
+console.log('unit: snapshot-diff (UE4SS 4.0.0 headers, .usmap, Steam buildid, atomic payload)');
+{
+  const work = mkdtempSync(path.join(tmpdir(), 'palsc-snap-'));
+  try {
+    const hdrV1 = path.join(work, 'hdr-v1');
+    const hdrV2 = path.join(work, 'hdr-v2');
+    mkdirSync(hdrV1, { recursive: true });
+    mkdirSync(hdrV2, { recursive: true });
+
+    // Steam appmanifest pinning buildid automatically in hdr-v2
+    writeFileSync(
+      path.join(work, 'appmanifest_1623730.acf'),
+      '"AppState"\n{\n\t"appid"\t\t"1623730"\n\t"name"\t\t"Palworld"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"25900111"\n}\n'
+    );
+    const acf = parseSteamManifest(path.join(work, 'appmanifest_1623730.acf'));
+    check('parseSteamManifest reads buildid + appid', acf?.buildid === '25900111' && acf?.appid === '1623730', JSON.stringify(acf));
+
+    // UE4SS 4.0.0 CXXHeaderDump v1 (with inheritance, enum, padding, bitfield)
+    writeFileSync(
+      path.join(hdrV1, 'Pal.hpp'),
+      `enum class EPalElementType : uint8 {
+        None = 0,
+        Normal = 1,
+        Fire = 2,
+        EPalElementType_MAX = 3,
+      };
+      struct FPalBaseRow : public FTableRowBase {
+        FName RowId; // 0x0008 (size: 0x8)
+      };
+      struct FPalCharacterParameterDatabaseRow : public FPalBaseRow {
+        int32 HP; // 0x0010 (size: 0x4)
+        FName OverridePartnerSkillTextID; // 0x0014 (size: 0x8)
+        uint8 bIsBoss : 1; // 0x001C (size: 0x1)
+        char padding_0x001D[0x3]; // 0x001D (size: 0x3)
+        EPalElementType ElementType1; // 0x0020 (size: 0x1)
+      };
+      struct FPalDeprecatedRow : public FTableRowBase {
+        int32 Legacy;
+      };
+      `
+    );
+    writeFileSync(
+      path.join(hdrV2, 'Pal.hpp'),
+      `enum class EPalElementType : uint8 {
+        None = 0,
+        Normal = 1,
+        Fire = 2,
+        Water = 3,
+        EPalElementType_MAX = 4,
+      };
+      enum class EPalNewEnum : uint8 {
+        Alpha = 0,
+      };
+      struct FPalBaseRow : public FTableRowBase {
+        FName RowId; // 0x0008 (size: 0x8)
+      };
+      struct FPalCharacterParameterDatabaseRow : public FPalBaseRow {
+        int32 Hp; // 0x0010 (size: 0x4)
+        FName OverridePartnerSkillNameTextID; // 0x0014 (size: 0x8)
+        uint8 bIsBoss : 1; // 0x001C (size: 0x1)
+        EPalElementType ElementType1; // 0x0020 (size: 0x1)
+        float BonusScale; // 0x0024 (size: 0x4)
+      };
+      struct FPalNewFeatureRow : public FTableRowBase {
+        bool bEnabled;
+      };
+      `
+    );
+    const tableMapPath = path.join(work, 'table-map.json');
+    writeFileSync(
+      tableMapPath,
+      JSON.stringify({
+        DT_PalMonsterParameter: 'PalCharacterParameterDatabaseRow',
+        DT_UnchangedTable: 'PalBaseRow',
+      })
+    );
+
+    const s1 = loadSnapshot(hdrV1, { buildid: '25246127', version: '1.0.5', tableMap: tableMapPath });
+    const s2 = loadSnapshot(hdrV2, { version: '1.1.0', tableMap: tableMapPath });
+    check('header dump v1 parsed inheritance + skipped padding', s1.structs.PalCharacterParameterDatabaseRow?.RowId === 'FName' && !('padding_0x001D' in s1.structs.PalCharacterParameterDatabaseRow), JSON.stringify(s1.structs.PalCharacterParameterDatabaseRow));
+    check('header dump v2 auto-discovered Steam buildid from appmanifest', s2.buildid === '25900111', s2.buildid);
+    check('enum MAX sentinel stripped', !('EPalElementType_MAX' in s1.enums.EPalElementType), JSON.stringify(s1.enums.EPalElementType));
+
+    const diff = diffSnapshots(s1, s2);
+    check('diff detects changed struct + added/removed structs', !!diff.structs.PalCharacterParameterDatabaseRow && jsonDeepEqual(diff.structsAdded, ['PalNewFeatureRow']) && jsonDeepEqual(diff.structsRemoved, ['PalDeprecatedRow']), JSON.stringify({ added: diff.structsAdded, removed: diff.structsRemoved }));
+    const charDiff = diff.structs.PalCharacterParameterDatabaseRow;
+    check('diff detects high-confidence rename (HP -> Hp)', charDiff.renames.some((r) => r.from === 'HP' && r.to === 'Hp' && r.confidence === 'high'), JSON.stringify(charDiff.renames));
+    check('diff detects medium-confidence rename (OverridePartnerSkillTextID -> OverridePartnerSkillNameTextID)', charDiff.renames.some((r) => r.from === 'OverridePartnerSkillTextID' && r.to === 'OverridePartnerSkillNameTextID' && r.confidence === 'medium'), JSON.stringify(charDiff.renames));
+    check('diff detects enum member addition + new enum', diff.enums.EPalElementType?.added?.[0]?.name === 'Water' && jsonDeepEqual(diff.enumsAdded, ['EPalNewEnum']), JSON.stringify({ enums: diff.enums, added: diff.enumsAdded }));
+    check('diff rolls up affected + unchanged DataTables', diff.affectedTables.DT_PalMonsterParameter === 'PalCharacterParameterDatabaseRow' && diff.unchangedTables.includes('DT_UnchangedTable') && !!diff.dataTables.DT_PalMonsterParameter, JSON.stringify({ affected: diff.affectedTables, unchanged: diff.unchangedTables }));
+
+    const payload = buildHubPrPayload(s1, s2, diff, { nowIso: '2026-12-20T00:00:00.000Z' });
+    check('atomic payload contains structs + diffs json + diffs md', jsonDeepEqual(payload.files.map((f) => f.path), ['structs/1.1.0.json', 'diffs/1.0.5..1.1.0.json', 'diffs/1.0.5..1.1.0.md']), JSON.stringify(payload.files.map((f) => f.path)));
+    const md = renderDiffMarkdown(diff);
+    check('rendered markdown has no em dashes and mentions buildid', !md.includes('\u2014') && md.includes('25900111') && md.includes('OverridePartnerSkillNameTextID'), md);
+
+    // .usmap v4 binary parsing + cross-format diffing
+    const usmap1Path = path.join(work, 'v1.usmap');
+    const usmap2Path = path.join(work, 'v2.usmap');
+    writeFileSync(
+      usmap1Path,
+      buildSyntheticUsmap({
+        enums: [{ name: 'EPalRarity', values: [{ name: 'Common', value: 0 }, { name: 'Rare', value: 1 }] }],
+        structs: [
+          { name: 'PalBase', props: [{ index: 0, name: 'Id', type: 'NameProperty' }] },
+          {
+            name: 'PalItemData',
+            super: 'PalBase',
+            propCount: 3,
+            props: [
+              { index: 0, name: 'Price', type: 'IntProperty' },
+              { index: 1, name: 'Rarity', type: 'EnumProperty', inner: { type: 'ByteProperty' }, enum: 'EPalRarity' },
+              { index: 2, name: 'Tags', type: 'ArrayProperty', inner: { type: 'NameProperty' } },
+            ],
+          },
+        ],
+      })
+    );
+    writeFileSync(
+      usmap2Path,
+      buildSyntheticUsmap({
+        enums: [{ name: 'EPalRarity', values: [{ name: 'Common', value: 0 }, { name: 'Rare', value: 1 }, { name: 'Mythic', value: 2 }] }],
+        structs: [
+          { name: 'PalBase', props: [{ index: 0, name: 'Id', type: 'NameProperty' }] },
+          {
+            name: 'PalItemData',
+            super: 'PalBase',
+            propCount: 4,
+            props: [
+              { index: 0, name: 'Price', type: 'FloatProperty' },
+              { index: 1, name: 'Rarity', type: 'EnumProperty', inner: { type: 'ByteProperty' }, enum: 'EPalRarity' },
+              { index: 2, name: 'Tags', type: 'ArrayProperty', inner: { type: 'NameProperty' } },
+              { index: 3, name: 'bTradeable', type: 'BoolProperty' },
+            ],
+          },
+        ],
+      })
+    );
+    const parsedUsmap = parseUsmapBuffer(readFileSync(usmap1Path));
+    check('.usmap v4 parser flattens super struct + formats C++ types', parsedUsmap.structs.PalItemData?.Id === 'FName' && parsedUsmap.structs.PalItemData?.Tags === 'TArray<FName>' && parsedUsmap.structs.PalItemData?.Rarity === 'EPalRarity', JSON.stringify(parsedUsmap.structs.PalItemData));
+
+    const us1 = loadSnapshot(usmap1Path, { buildid: '25246127', version: '1.0.5' });
+    const us2 = loadSnapshot(usmap2Path, { buildid: '25900111', version: '1.1.0' });
+    const usDiff = diffSnapshots(us1, us2);
+    check('.usmap diff detects retyped field (int32 -> float), added bool, and added enum value', usDiff.structs.PalItemData?.retyped?.[0]?.from === 'int32' && usDiff.structs.PalItemData?.retyped?.[0]?.to === 'float' && usDiff.structs.PalItemData?.added?.[0]?.field === 'bTradeable' && usDiff.enums.EPalRarity?.added?.[0]?.name === 'Mythic', JSON.stringify(usDiff));
+
+    // CLI dry-run + --out + --json (offline against DEAD_API)
+    const palsc = path.join(root, 'bin', 'palsc.mjs');
+    const outDir = path.join(work, 'out-payload');
+    let r = await run([
+      palsc, 'snapshot-diff',
+      '--from', hdrV1, '--to', hdrV2,
+      '--from-buildid', '25246127', '--to-buildid', '25900111',
+      '--from-version', '1.0.5', '--to-version', '1.1.0',
+      '--table-map', tableMapPath,
+      '--out', outDir, '--json',
+    ]);
+    check('CLI snapshot-diff --out --json exits 0 offline', r.code === 0, r.stderr);
+    const cliJson = JSON.parse(r.stdout);
+    check('CLI snapshot-diff --json outputs structured delta + files list', cliJson.pair === '1.0.5..1.1.0' && cliJson.hasChanges === true && cliJson.files.length === 3, r.stdout);
+    check('CLI snapshot-diff --out writes atomic hub files + payload.json', existsSync(path.join(outDir, 'structs', '1.1.0.json')) && existsSync(path.join(outDir, 'diffs', '1.0.5..1.1.0.json')) && existsSync(path.join(outDir, 'diffs', '1.0.5..1.1.0.md')) && existsSync(path.join(outDir, 'payload.json')));
+
+    // CLI validation guards before network
+    r = await run([palsc, 'snapshot-diff', '--from', hdrV1]);
+    check('CLI snapshot-diff missing --to exits 1', r.code === 1 && r.stderr.includes('requires both --from and --to'), r.all);
+
+    const isolatedSnap = path.join(work, 'isolated');
+    mkdirSync(isolatedSnap, { recursive: true });
+    writeFileSync(path.join(isolatedSnap, 'a.json'), JSON.stringify({ palworldVersion: '1.0', structs: { S: { A: 'int32' } } }));
+    writeFileSync(path.join(isolatedSnap, 'b.json'), JSON.stringify({ palworldVersion: '1.1', structs: { S: { A: 'int32', B: 'float' } } }));
+    const isolatedSub = path.join(tmpdir(), `palsc-nobuild-${process.pid}`);
+    mkdirSync(isolatedSub, { recursive: true });
+    try {
+      const fA = path.join(isolatedSub, 'a.json');
+      const fB = path.join(isolatedSub, 'b.json');
+      writeFileSync(fA, JSON.stringify({ palworldVersion: '1.0', structs: { S: { A: 'int32' } } }));
+      writeFileSync(fB, JSON.stringify({ palworldVersion: '1.1', structs: { S: { A: 'int32', B: 'float' } } }));
+      r = await run([palsc, 'snapshot-diff', '--from', fA, '--to', fB, '--submit']);
+      check('CLI snapshot-diff --submit without Steam buildid fails before network', r.code === 1 && r.stderr.includes('pinned Steam buildid') && !r.all.includes('GitHub'), r.all);
+    } finally {
+      rmSync(isolatedSub, { recursive: true, force: true });
+    }
+
+    // Mock GitHub API: atomic single-commit PR submission (direct push + fork)
+    let allowPush = true;
+    const apiPosts = [];
+    let blobSeq = 0;
+    const snapServer = createServer((req, res) => {
+      let body = '';
+      req.on('data', (d) => (body += d));
+      req.on('end', () => {
+        const { pathname } = new URL(req.url, 'http://x');
+        const send = (code, obj) => {
+          res.writeHead(code, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(obj));
+        };
+        if (req.method === 'POST') {
+          const parsed = body ? JSON.parse(body) : null;
+          apiPosts.push({ path: pathname, body: parsed });
+          if (pathname.endsWith('/git/blobs')) return send(201, { sha: `blob${++blobSeq}`.padEnd(40, '0') });
+          if (pathname.endsWith('/git/trees')) return send(201, { sha: 't'.repeat(40) });
+          if (pathname.endsWith('/git/commits')) return send(201, { sha: 'c'.repeat(40) });
+          if (pathname.endsWith('/git/refs')) return send(201, { ref: parsed.ref });
+          if (pathname === '/repos/t/hub/forks') return send(202, { full_name: 'contrib/hub', owner: { login: 'contrib' } });
+          if (pathname === '/repos/t/hub/pulls') return send(201, { html_url: 'https://example.test/pr/88', number: 88 });
+          return send(201, {});
+        }
+        switch (pathname) {
+          case '/repos/t/hub':
+            return send(200, { default_branch: 'main', permissions: { push: allowPush, pull: true } });
+          case '/user':
+            return send(200, { login: 'contrib' });
+          case '/repos/t/hub/pulls':
+            return send(200, []);
+          case '/repos/t/hub/git/ref/heads/main':
+          case '/repos/contrib/hub/git/ref/heads/main':
+            return send(200, { object: { sha: 'a'.repeat(40) } });
+          case `/repos/t/hub/git/commits/${'a'.repeat(40)}`:
+          case `/repos/contrib/hub/git/commits/${'a'.repeat(40)}`:
+            return send(200, { tree: { sha: '0'.repeat(40) } });
+          default:
+            return send(404, { message: `mock: no route for ${req.method} ${pathname}` });
+        }
+      });
+    });
+    await new Promise((resolve) => snapServer.listen(0, '127.0.0.1', resolve));
+    const snapBase = `http://127.0.0.1:${snapServer.address().port}`;
+    const snapEnv = { PALSC_API_BASE: snapBase, GH_TOKEN: 'mock-token' };
+
+    r = await run([
+      palsc, 'snapshot-diff',
+      '--from', usmap1Path, '--to', usmap2Path,
+      '--from-buildid', '25246127', '--to-buildid', '25900111',
+      '--from-version', '1.0.5', '--to-version', '1.1.0',
+      '--repo', 't/hub', '--submit',
+    ], snapEnv);
+    check('mock snapshot-diff submit (push): exit 0 + PR URL', r.code === 0 && r.stdout.includes('PR created: https://example.test/pr/88'), r.all);
+    const blobs = apiPosts.filter((p) => p.path === '/repos/t/hub/git/blobs');
+    const trees = apiPosts.filter((p) => p.path === '/repos/t/hub/git/trees');
+    const commits = apiPosts.filter((p) => p.path === '/repos/t/hub/git/commits');
+    const snapPr = apiPosts.find((p) => p.path === '/repos/t/hub/pulls');
+    check('mock snapshot-diff submit: atomic single commit with 3 blobs + 1 tree + 1 commit', blobs.length === 3 && trees.length === 1 && trees[0].body.tree.length === 3 && commits.length === 1, JSON.stringify({ blobs: blobs.length, trees: trees.length, commits: commits.length }));
+    check('mock snapshot-diff submit: PR title & body cite Steam buildid with no em dashes', snapPr?.body.title.includes('25900111') && !snapPr?.body.body.includes('\u2014'), JSON.stringify(snapPr?.body));
+
+    // Fork path
+    allowPush = false;
+    apiPosts.length = 0;
+    r = await run([
+      palsc, 'snapshot-diff',
+      '--from', usmap1Path, '--to', usmap2Path,
+      '--from-buildid', '25246127', '--to-buildid', '25900111',
+      '--from-version', '1.0.5', '--to-version', '1.1.0',
+      '--repo', 't/hub', '--submit',
+    ], snapEnv);
+    const forkPr = apiPosts.find((p) => p.path === '/repos/t/hub/pulls');
+    check('mock snapshot-diff submit (fork): commits to fork and opens cross-repo PR', r.code === 0 && apiPosts.some((p) => p.path === '/repos/contrib/hub/git/commits') && forkPr?.body.head.startsWith('contrib:snapshot-diff-1.0.5..1.1.0-'), r.all);
+
+    snapServer.close();
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -9,6 +9,7 @@ PalSchema 0.6.0+ ships an in-game Schema Generator (UE4SS Debugging Tools → *P
 ```
 palsc collect --dir <path> [--submit] [--repo owner/repo] [--token <gh-token>] [--path schemas/vX.Y]
 palsc validate --dir <path>          # local-only validation, no network
+palsc snapshot-diff --from <path> --to <path> [--from-buildid <id>] [--to-buildid <id>] [--out <dir>] [--json] [--submit]
 ```
 
 1. **Scan + validate** `--dir` for `DT_*.schema.json`. Two formats are accepted:
@@ -21,6 +22,16 @@ palsc validate --dir <path>          # local-only validation, no network
 5. The same PR also updates the hub's catalog, `index.json` (new tables added, per-table metadata refreshed, `generatedAt` bumped), replicating the hub's `build-index.mjs` rules, so every submission is mergeable without follow-up work by the registry owner. `index.json` is the only catalog the hub's browser and `palschema-validate` read; the per-version `schemas/v<ver>/_manifest.json` is a paldex-derivation provenance snapshot nothing consumes, so submissions leave it untouched rather than mislabel Schema Generator tables as derived.
 
 Token resolution: `--token` → `GH_TOKEN` → `GITHUB_TOKEN` → `gh auth token`. Read-only use (validate/diff/dry-run) needs no token. No credentials ship with the tool — `--submit` always acts as *your* GitHub account (classic PAT with `repo`/`public_repo` scope, or a `gh` login).
+
+### Cross-build snapshot diffs (`palsc snapshot-diff`)
+
+`palsc snapshot-diff` ingests two snapshots (UE4SS 4.0.0 C++ Header Dumps, uncompressed `.usmap` v1-v4 binaries, `palschema-hub` struct JSON files, or `DT_*.schema.json` folders), pins them to Steam `buildid` (via `--from-buildid` / `--to-buildid` or automatic `appmanifest_1623730.acf` lookup), computes structured struct, property, enum, and DataTable deltas (with conservative high/medium rename detection), and emits an atomic PR-ready payload for `palschema-hub`:
+
+- `structs/<to>.json`
+- `diffs/<from>..<to>.json`
+- `diffs/<from>..<to>.md`
+
+Run locally with `--out <dir>` and/or `--json` (zero network access), or pass `--submit` with a pinned `--to-buildid` to commit all payload files in one atomic Git Data API commit and open a PR against `palschema-hub`.
 
 ## The registry-side CI gate
 
