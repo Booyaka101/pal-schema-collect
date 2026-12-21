@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1 - 2026-12-21
+
+- Published via npm OIDC Trusted Publishing with verified SLSA provenance from GitHub Actions (`release.yml`).
+
 ## 0.3.0 - 2026-12-20
 
 - Added `palsc snapshot-diff` (`src/snapshot.mjs`, `src/collect.mjs`, `bin/palsc.mjs`) to ingest UE4SS 4.0.0 C++ Header Dumps, uncompressed `.usmap` v1-v4 binaries, `palschema-hub` struct JSON snapshots, and `DT_*.schema.json` directories pinned to Steam `buildid` (via `--from-buildid`/`--to-buildid` or automatic `appmanifest_1623730.acf` lookup).
