@@ -1,0 +1,52 @@
+{
+  "title": "pal-schema-collect",
+  "repo_slug": "pal-schema-collect",
+  "category": "CLI / SCHEMA",
+  "meta_right": "v0.3.1 · NODE 18+ · MIT",
+  "tagline": "Validates PalSchema Schema Generator output and submits it to palschema-hub as an automated GitHub PR.",
+  "schematic": "radar",
+  "status": "ok",
+  "metrics": [
+    ["RUNTIME", "Node 18+ · 0 Deps"],
+    ["COMMANDS", "3 CLI Subcommands"],
+    ["TESTS", "83 Checks Passing"],
+    ["PUBLISH", "npm OIDC Provenance"]
+  ],
+  "buttons": [
+    {"label": "INSTALL ON NPM", "primary": true},
+    {"label": "RELEASE V0.3.1"},
+    {"label": "PALSCHEMA-HUB"}
+  ],
+  "pipeline": [
+    {"title": "1. Ingest", "lines": ["DT_*.schema.json", "Headers / .usmap v1-v4"]},
+    {"title": "2. Validate", "lines": ["Local rules, 0 network", "Raw -> registry format"], "accent": true},
+    {"title": "3. Diff", "lines": ["Git blob SHA + JSON eq", "Rename & enum deltas"]},
+    {"title": "4. Catalog", "lines": ["Syncs root index.json", "No duplicate open PRs"]},
+    {"title": "5. Submit PR", "lines": ["Branch or auto-fork", "Atomic Git Data commit"]}
+  ],
+  "telemetry_chart": {
+    "subtitle": "OFFLINE SUITE / NODE 22 · WIN 11",
+    "rows": [
+      {"label": "offline test suite", "pct": 1.0, "value": "83 / 83 passing", "tone": "forest"},
+      {"label": "validation & convert", "pct": 0.34, "value": "28 / 83 checks", "tone": "neutral"},
+      {"label": "snapshot-diff suite", "pct": 0.27, "value": "22 / 83 checks", "tone": "accent"},
+      {"label": "mock GitHub API flows", "pct": 0.24, "value": "20 / 83 checks", "tone": "forest"}
+    ]
+  },
+  "demo": {
+    "title": "pal-schema-collect · bash",
+    "lines": [
+      {"kind": "cmd", "text": "npx pal-schema-collect validate --dir ./schemas/raw"},
+      {"kind": "ok", "text": "  ok DT_RawFixture.schema.json (generator raw format)"},
+      {"kind": "out", "text": "1 schema file(s) valid."},
+      {"kind": "cmd", "text": "npx pal-schema-collect collect --dir ./test-schemas --submit"},
+      {"kind": "accent", "text": "  + DT_TestAlpha.schema.json (new)"},
+      {"kind": "accent", "text": "  + DT_TestBeta.schema.json (new)"},
+      {"kind": "ok", "text": "PR created: https://github.com/Booyaka101/palschema-hub/pull/2"}
+    ]
+  },
+  "telemetry": {
+    "github_release": true,
+    "npm": "pal-schema-collect"
+  }
+}
