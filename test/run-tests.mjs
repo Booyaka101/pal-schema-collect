@@ -5,14 +5,15 @@
 
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import * as zlib from 'node:zlib';
 import { inspectSchema, normalizeContent, jsonDeepEqual } from '../src/validate.mjs';
 import { convertRawToRegistry } from '../src/convert.mjs';
 import { gitBlobSha } from '../src/github.mjs';
-import { parseSchemaMeta, applySubmission } from '../src/indexes.mjs';
+import { parseSchemaMeta, applySubmission, cmpVersions } from '../src/indexes.mjs';
 import {
   parseSteamManifest,
   parseUsmapBuffer,
@@ -183,6 +184,34 @@ console.log('unit: indexes');
 
   const fresh = applySubmission(null, '2.0', [{ table: 'DT_New', json: alpha }], NOW);
   check('missing index bootstrapped', fresh.rootIndex.versions.includes('2.0') && jsonDeepEqual(fresh.rootIndex.schemas['2.0'], ['DT_New']));
+
+  // Numeric version ordering (1.2 < 1.10) and .note preservation (hub check-index.mjs parity)
+  check('cmpVersions sorts 1.2 before 1.10', cmpVersions('1.2', '1.10') < 0 && cmpVersions('1.10', '1.2') > 0 && cmpVersions('1.0', '1.0.0') === 0);
+  const noteV1 = { text: 'Row keys are counters', source: 'paldex FModel dump' };
+  const noteV2 = { text: 'Updated note text', source: 'updated dump' };
+  const notedRoot = {
+    versions: ['1.2', '1.0'],
+    schemas: { '1.0': ['DT_ItemLotteryDataTable'], '1.2': ['DT_ItemLotteryDataTable'] },
+    tables: {
+      '1.0': { DT_ItemLotteryDataTable: { rowStruct: 'PalLottery', fields: 1, rows: 10, source: 's', note: noteV1 } },
+      '1.2': { DT_ItemLotteryDataTable: { rowStruct: 'PalLottery', fields: 1, rows: 10, source: 's', note: noteV2 } },
+    },
+    generatedAt: '2026-01-01T00:00:00.000Z',
+  };
+  const updatedSameVer = applySubmission(notedRoot, '1.0', [
+    { table: 'DT_ItemLotteryDataTable', json: alpha },
+    { table: 'DT_Unnoted', json: alpha },
+  ], NOW);
+  check('root index: existing version update preserves its own .note', jsonDeepEqual(updatedSameVer.rootIndex.tables['1.0'].DT_ItemLotteryDataTable.note, noteV1));
+  check('root index: unnoted table does not gain .note', !('note' in updatedSameVer.rootIndex.tables['1.0'].DT_Unnoted));
+  updatedSameVer.rootIndex.tables['1.0'].DT_ItemLotteryDataTable.note.text = 'mutated';
+  check('root index: preserved .note is cloned (input unchanged)', notedRoot.tables['1.0'].DT_ItemLotteryDataTable.note.text === 'Row keys are counters');
+
+  const addedNewVer = applySubmission(notedRoot, '1.10', [
+    { table: 'DT_ItemLotteryDataTable', json: alpha },
+  ], NOW);
+  check('root index: versions sorted numerically (1.0, 1.2, 1.10)', jsonDeepEqual(addedNewVer.rootIndex.versions, ['1.0', '1.2', '1.10']), JSON.stringify(addedNewVer.rootIndex.versions));
+  check('root index: new version inherits newest existing .note and retains v1.0 note', jsonDeepEqual(addedNewVer.rootIndex.tables['1.10'].DT_ItemLotteryDataTable.note, noteV2) && jsonDeepEqual(addedNewVer.rootIndex.tables['1.0'].DT_ItemLotteryDataTable.note, noteV1), JSON.stringify(addedNewVer.rootIndex.tables));
 }
 
 // ---------- mock GitHub API: full submit flow, offline ----------
@@ -324,8 +353,16 @@ console.log('mock api: full submit flow');
   server.close();
 }
 
-// Helper to synthesize a valid uncompressed UE5 .usmap v4 buffer for unit tests.
-function buildSyntheticUsmap({ enums = [], structs = [] }) {
+// Helper to synthesize a UE5 .usmap v4 buffer (optionally versioned and compressed).
+function buildSyntheticUsmap({
+  enums = [],
+  structs = [],
+  versioning = null,
+  compression = 0,
+  compressedPayload = null,
+  compressedSize = null,
+  decompressedSize = null,
+} = {}) {
   const names = [];
   const nameIdx = (s) => {
     if (s == null) return -1;
@@ -360,58 +397,97 @@ function buildSyntheticUsmap({ enums = [], structs = [] }) {
     NameProperty: 5, DoubleProperty: 7, ArrayProperty: 8, StructProperty: 9, StrProperty: 10,
     MapProperty: 24, SetProperty: 25, EnumProperty: 26,
   };
-  const parts = [];
-  const u8 = (v) => { const b = Buffer.alloc(1); b[0] = v; parts.push(b); };
-  const u16 = (v) => { const b = Buffer.alloc(2); b.writeUInt16LE(v, 0); parts.push(b); };
-  const i32 = (v) => { const b = Buffer.alloc(4); b.writeInt32LE(v, 0); parts.push(b); };
-  const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v, 0); parts.push(b); };
-  const i64 = (v) => { const b = Buffer.alloc(8); b.writeBigInt64LE(BigInt(v), 0); parts.push(b); };
+  const makeWriter = () => {
+    const parts = [];
+    const u8 = (v) => { const b = Buffer.alloc(1); b[0] = v; parts.push(b); };
+    const u16 = (v) => { const b = Buffer.alloc(2); b.writeUInt16LE(v, 0); parts.push(b); };
+    const i32 = (v) => { const b = Buffer.alloc(4); b.writeInt32LE(v, 0); parts.push(b); };
+    const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v, 0); parts.push(b); };
+    const i64 = (v) => { const b = Buffer.alloc(8); b.writeBigInt64LE(BigInt(v), 0); parts.push(b); };
+    return { parts, u8, u16, i32, u32, i64, raw: (b) => parts.push(b) };
+  };
+
+  const body = makeWriter();
   const writeType = (t) => {
-    u8(TYPE_IDS[t.type]);
-    if (t.type === 'EnumProperty') { writeType(t.inner); i32(nameIdx(t.enum)); }
-    else if (t.type === 'StructProperty') i32(nameIdx(t.struct));
+    body.u8(TYPE_IDS[t.type]);
+    if (t.type === 'EnumProperty') { writeType(t.inner); body.i32(nameIdx(t.enum)); }
+    else if (t.type === 'StructProperty') body.i32(nameIdx(t.struct));
     else if (t.type === 'ArrayProperty' || t.type === 'SetProperty') writeType(t.inner);
     else if (t.type === 'MapProperty') { writeType(t.inner); writeType(t.value); }
   };
 
-  u16(0x30c4); // magic
-  u8(4); // version 4 (LongFName + LargeEnums)
-  i32(0); // hasVersioning = false
-  u8(0); // compression = none
-  u32(0); // comp size
-  u32(0); // decomp size
-
-  u32(names.length);
+  body.u32(names.length);
   for (const n of names) {
     const nb = Buffer.from(n, 'utf8');
-    u16(nb.length);
-    parts.push(nb);
+    body.u16(nb.length);
+    body.raw(nb);
   }
 
-  u32(enums.length);
+  body.u32(enums.length);
   for (const e of enums) {
-    i32(nameIdx(e.name));
-    u16(e.values.length);
+    body.i32(nameIdx(e.name));
+    body.u16(e.values.length);
     for (const m of e.values) {
-      i64(m.value);
-      i32(nameIdx(m.name));
+      body.i64(m.value);
+      body.i32(nameIdx(m.name));
     }
   }
 
-  u32(structs.length);
+  body.u32(structs.length);
   for (const s of structs) {
-    i32(nameIdx(s.name));
-    i32(nameIdx(s.super ?? null));
-    u16(s.propCount ?? s.props.length);
-    u16(s.props.length);
+    body.i32(nameIdx(s.name));
+    body.i32(nameIdx(s.super ?? null));
+    body.u16(s.propCount ?? s.props.length);
+    body.u16(s.props.length);
     for (const p of s.props) {
-      u16(p.index);
-      u8(p.arraySize ?? 1);
-      i32(nameIdx(p.name));
+      body.u16(p.index);
+      body.u8(p.arraySize ?? 1);
+      body.i32(nameIdx(p.name));
       writeType(p);
     }
   }
-  return Buffer.concat(parts);
+
+  const rawBody = Buffer.concat(body.parts);
+  let payload = rawBody;
+  if (compressedPayload !== null) {
+    payload = compressedPayload;
+  } else if (compression === 2) {
+    payload = zlib.brotliCompressSync(rawBody);
+  } else if (compression === 3 && typeof zlib.zstdCompressSync === 'function') {
+    payload = zlib.zstdCompressSync(rawBody);
+  }
+
+  const hdr = makeWriter();
+  hdr.u16(0x30c4); // magic
+  hdr.u8(4); // version 4 (LongFName + LargeEnums)
+  if (versioning) {
+    hdr.i32(1); // hasVersioning = true
+    hdr.i32(versioning.fileVersionUE4 ?? 522);
+    hdr.i32(versioning.fileVersionUE5 ?? 1009);
+    const cvs = versioning.customVersions || [];
+    hdr.u32(cvs.length);
+    for (const cv of cvs) {
+      hdr.raw(Buffer.from(cv.guid, 'hex'));
+      hdr.i32(cv.version);
+    }
+    hdr.u32(versioning.netCL ?? 0);
+  } else {
+    hdr.i32(0); // hasVersioning = false
+  }
+  hdr.u8(compression);
+  hdr.u32(compressedSize ?? (compression === 0 ? 0 : payload.length));
+  hdr.u32(decompressedSize ?? (compression === 0 ? 0 : rawBody.length));
+  hdr.raw(payload);
+  return Buffer.concat(hdr.parts);
+}
+
+function expectThrows(fn, re) {
+  try {
+    fn();
+    return { ok: false, msg: 'did not throw' };
+  } catch (e) {
+    return { ok: re.test(e.message), msg: e.message };
+  }
 }
 
 // ---------- unit + CLI: snapshot-diff ----------
@@ -561,6 +637,133 @@ console.log('unit: snapshot-diff (UE4SS 4.0.0 headers, .usmap, Steam buildid, at
     const usDiff = diffSnapshots(us1, us2);
     check('.usmap diff detects retyped field (int32 -> float), added bool, and added enum value', usDiff.structs.PalItemData?.retyped?.[0]?.from === 'int32' && usDiff.structs.PalItemData?.retyped?.[0]?.to === 'float' && usDiff.structs.PalItemData?.added?.[0]?.field === 'bTradeable' && usDiff.enums.EPalRarity?.added?.[0]?.name === 'Mythic', JSON.stringify(usDiff));
 
+    // Versioned + compressed .usmap v4 (Brotli, Zstd, Oodle hook, and header/bounds errors)
+    const v2Schema = {
+      enums: [{ name: 'EPalRarity', values: [{ name: 'Common', value: 0 }, { name: 'Rare', value: 1 }, { name: 'Mythic', value: 2 }] }],
+      structs: [
+        { name: 'PalBase', props: [{ index: 0, name: 'Id', type: 'NameProperty' }] },
+        {
+          name: 'PalItemData',
+          super: 'PalBase',
+          propCount: 4,
+          props: [
+            { index: 0, name: 'Price', type: 'FloatProperty' },
+            { index: 1, name: 'Rarity', type: 'EnumProperty', inner: { type: 'ByteProperty' }, enum: 'EPalRarity' },
+            { index: 2, name: 'Tags', type: 'ArrayProperty', inner: { type: 'NameProperty' } },
+            { index: 3, name: 'bTradeable', type: 'BoolProperty' },
+          ],
+        },
+      ],
+    };
+    const sampleVersioning = {
+      fileVersionUE4: 522,
+      fileVersionUE5: 1009,
+      customVersions: [
+        { guid: '00112233445566778899aabbccddeeff', version: 42 },
+        { guid: 'ffeeddccbbaa99887766554433221100', version: 7 },
+      ],
+      netCL: 123456,
+    };
+    const brotliVersionedBuf = buildSyntheticUsmap({ ...v2Schema, versioning: sampleVersioning, compression: 2 });
+    const parsedBrotli = parseUsmapBuffer(brotliVersionedBuf);
+    check('.usmap v4 versioned + Brotli decodes structs, enums, and versioning metadata', parsedBrotli.compression === 2 && parsedBrotli.versioning?.fileVersionUE5 === 1009 && parsedBrotli.versioning?.customVersions?.length === 2 && parsedBrotli.versioning?.customVersions[0].guid === '00112233445566778899aabbccddeeff' && parsedBrotli.versioning?.netCL === 123456 && parsedBrotli.structs.PalItemData?.bTradeable === 'bool' && parsedBrotli.enums.EPalRarity?.Mythic === 2, JSON.stringify(parsedBrotli));
+
+    const brotliPath = path.join(work, 'new_brotli_versioned.usmap');
+    writeFileSync(brotliPath, brotliVersionedBuf);
+
+    // Zstd (native on Node 22.15+/23.8+/24+, actionable error on older Node)
+    if (typeof zlib.zstdDecompressSync === 'function') {
+      const zstdBuf = buildSyntheticUsmap({ ...v2Schema, versioning: sampleVersioning, compression: 3 });
+      const parsedZstd = parseUsmapBuffer(zstdBuf);
+      check('.usmap v4 versioned + Zstd decodes cleanly', parsedZstd.compression === 3 && parsedZstd.structs.PalItemData?.Price === 'float' && parsedZstd.enums.EPalRarity?.Mythic === 2, JSON.stringify(parsedZstd));
+      const zstdPayload = zlib.zstdCompressSync(buildSyntheticUsmap(v2Schema).subarray(16));
+      const zstdBadSize = buildSyntheticUsmap({ ...v2Schema, compression: 3, compressedPayload: zstdPayload, compressedSize: zstdPayload.length, decompressedSize: 12 });
+      const zstdErr = expectThrows(() => parseUsmapBuffer(zstdBadSize), /decompressed size mismatch/i);
+      check('.usmap v4 Zstd rejects decompressedSize smaller than actual output', zstdErr.ok, zstdErr.msg);
+    } else {
+      const zstdStub = buildSyntheticUsmap({ ...v2Schema, compression: 3, compressedPayload: Buffer.from('stub'), compressedSize: 4, decompressedSize: 16 });
+      const err = expectThrows(() => parseUsmapBuffer(zstdStub), /22\.15|zstdDecompressSync/);
+      check('.usmap v4 Zstd on older Node throws actionable version error', err.ok, err.msg);
+    }
+
+    // Error / boundary edge cases
+    const truncatedBuf = brotliVersionedBuf.subarray(0, brotliVersionedBuf.length - 4);
+    let err = expectThrows(() => parseUsmapBuffer(truncatedBuf), /truncated compressed payload/i);
+    check('.usmap rejects truncated compressed payload', err.ok, err.msg);
+
+    const rawV2Payload = buildSyntheticUsmap(v2Schema).subarray(16);
+    const brotliPayload = zlib.brotliCompressSync(rawV2Payload);
+    const badLargerDecomp = buildSyntheticUsmap({ ...v2Schema, compression: 2, compressedPayload: brotliPayload, compressedSize: brotliPayload.length, decompressedSize: rawV2Payload.length + 10 });
+    err = expectThrows(() => parseUsmapBuffer(badLargerDecomp), /decompressed size mismatch/i);
+    check('.usmap rejects decompressedSize larger than actual output', err.ok, err.msg);
+
+    const badSmallerDecomp = buildSyntheticUsmap({ ...v2Schema, compression: 2, compressedPayload: brotliPayload, compressedSize: brotliPayload.length, decompressedSize: rawV2Payload.length - 5 });
+    err = expectThrows(() => parseUsmapBuffer(badSmallerDecomp), /decompressed size mismatch/i);
+    check('.usmap rejects decompressedSize smaller than actual output', err.ok, err.msg);
+
+    const badZeroComp = buildSyntheticUsmap({ ...v2Schema, compression: 2, compressedPayload: Buffer.alloc(0), compressedSize: 0, decompressedSize: 16 });
+    err = expectThrows(() => parseUsmapBuffer(badZeroComp), /zero size/i);
+    check('.usmap rejects zero compressedSize on compressed method', err.ok, err.msg);
+
+    const badMethod = buildSyntheticUsmap({ ...v2Schema, compression: 99, compressedPayload: Buffer.from([1, 2, 3, 4]), compressedSize: 4, decompressedSize: 4 });
+    err = expectThrows(() => parseUsmapBuffer(badMethod), /unsupported .usmap compression method 99/i);
+    check('.usmap rejects unsupported compression method 99', err.ok, err.msg);
+
+    const prevOozEnv = process.env.PALSC_OOZ_BIN;
+    delete process.env.PALSC_OOZ_BIN;
+    try {
+      const oodleStub = buildSyntheticUsmap({ ...v2Schema, compression: 1, compressedPayload: Buffer.from('fake'), compressedSize: 4, decompressedSize: rawV2Payload.length });
+      err = expectThrows(() => parseUsmapBuffer(oodleStub), /--ooz-bin/);
+      check('.usmap Oodle method 1 without --ooz-bin throws actionable error', err.ok, err.msg);
+
+      const badOoz = path.join(work, 'missing-ooz-bin');
+      err = expectThrows(() => parseUsmapBuffer(oodleStub, { oozBin: badOoz }), /missing-ooz-bin/);
+      check('.usmap Oodle method 1 reports failing --ooz-bin path', err.ok, err.msg);
+
+      process.env.PALSC_OOZ_BIN = badOoz;
+      err = expectThrows(() => parseUsmapBuffer(oodleStub), /missing-ooz-bin/);
+      check('.usmap Oodle method 1 reads PALSC_OOZ_BIN env fallback', err.ok, err.msg);
+      delete process.env.PALSC_OOZ_BIN;
+
+      if (process.platform !== 'win32') {
+        const mockOoz = path.join(work, 'mock-ooz');
+        writeFileSync(
+          mockOoz,
+          `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const [inp, job] = process.argv.slice(2);
+const lines = readFileSync(job, 'utf8').trim().split('\\n');
+const out = lines[0].slice(5);
+const [off, csize, usize] = lines[1].split(/\\s+/).map(Number);
+const data = readFileSync(inp).subarray(off, off + csize);
+if (data.length !== csize || usize !== data.length) process.exit(2);
+writeFileSync(out, data);
+`
+        );
+        chmodSync(mockOoz, 0o755);
+        const oodleEcho = buildSyntheticUsmap({ ...v2Schema, compression: 1, compressedPayload: rawV2Payload, compressedSize: rawV2Payload.length, decompressedSize: rawV2Payload.length });
+        const parsedOodle = parseUsmapBuffer(oodleEcho, { oozBin: mockOoz });
+        check('.usmap Oodle method 1 invokes ooz-decompress <input> <jobfile> contract', parsedOodle.compression === 1 && parsedOodle.structs.PalItemData?.Price === 'float', JSON.stringify(parsedOodle));
+      }
+    } finally {
+      if (prevOozEnv !== undefined) process.env.PALSC_OOZ_BIN = prevOozEnv;
+    }
+
+    const hugeCvHdr = Buffer.alloc(24);
+    hugeCvHdr.writeUInt16LE(0x30c4, 0);
+    hugeCvHdr[2] = 4;
+    hugeCvHdr.writeInt32LE(1, 3);
+    hugeCvHdr.writeInt32LE(522, 7);
+    hugeCvHdr.writeInt32LE(1009, 11);
+    hugeCvHdr.writeUInt32LE(0xffffffff, 15);
+    err = expectThrows(() => parseUsmapBuffer(hugeCvHdr), /truncated custom versions/i);
+    check('.usmap rejects huge customVersionCount before allocating', err.ok, err.msg);
+
+    const shortBodyComp = zlib.brotliCompressSync(Buffer.from([1, 0, 0, 0]));
+    const shortBodyBuf = buildSyntheticUsmap({ compression: 2, compressedPayload: shortBodyComp, compressedSize: shortBodyComp.length, decompressedSize: 4 });
+    err = expectThrows(() => parseUsmapBuffer(shortBodyBuf), /truncated/i);
+    check('.usmap rejects truncated decompressed body cleanly', err.ok, err.msg);
+
     // CLI dry-run + --out + --json (offline against DEAD_API)
     const palsc = path.join(root, 'bin', 'palsc.mjs');
     const outDir = path.join(work, 'out-payload');
@@ -576,6 +779,22 @@ console.log('unit: snapshot-diff (UE4SS 4.0.0 headers, .usmap, Steam buildid, at
     const cliJson = JSON.parse(r.stdout);
     check('CLI snapshot-diff --json outputs structured delta + files list', cliJson.pair === '1.0.5..1.1.0' && cliJson.hasChanges === true && cliJson.files.length === 3, r.stdout);
     check('CLI snapshot-diff --out writes atomic hub files + payload.json', existsSync(path.join(outDir, 'structs', '1.1.0.json')) && existsSync(path.join(outDir, 'diffs', '1.0.5..1.1.0.json')) && existsSync(path.join(outDir, 'diffs', '1.0.5..1.1.0.md')) && existsSync(path.join(outDir, 'payload.json')));
+
+    // CLI snapshot-diff with versioned + Brotli .usmap (worked example)
+    r = await run([
+      palsc, 'snapshot-diff',
+      '--from', usmap1Path, '--to', brotliPath,
+      '--from-buildid', '25246127', '--to-buildid', '27405241',
+      '--json',
+    ]);
+    const brotliCli = r.code === 0 ? JSON.parse(r.stdout) : null;
+    check('CLI snapshot-diff decodes versioned + Brotli .usmap with buildids', r.code === 0 && brotliCli?.from?.buildid === '25246127' && brotliCli?.to?.buildid === '27405241' && brotliCli?.diff?.structs?.PalItemData?.retyped?.[0]?.to === 'float' && brotliCli?.diff?.enums?.EPalRarity?.added?.[0]?.name === 'Mythic', r.all);
+
+    // CLI --ooz-bin forwarding on Oodle method 1 (without external binary, fails cleanly)
+    const oodleCliPath = path.join(work, 'oodle.usmap');
+    writeFileSync(oodleCliPath, buildSyntheticUsmap({ ...v2Schema, compression: 1, compressedPayload: Buffer.from('fake'), compressedSize: 4, decompressedSize: rawV2Payload.length }));
+    r = await run([palsc, 'snapshot-diff', '--from', usmap1Path, '--to', oodleCliPath, '--ooz-bin', path.join(work, 'nope-ooz')], { PALSC_OOZ_BIN: '' });
+    check('CLI snapshot-diff forwards --ooz-bin to parseUsmapBuffer', r.code === 1 && r.stderr.includes('nope-ooz'), r.all);
 
     // CLI validation guards before network
     r = await run([palsc, 'snapshot-diff', '--from', hdrV1]);

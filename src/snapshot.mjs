@@ -1,8 +1,11 @@
 // UE4SS 4.0.0 Header Dump / .usmap / JSON snapshot ingestion and structured
 // diffing for palschema-hub atomic PR payloads.
 
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
+import * as zlib from 'node:zlib';
 
 const USMAP_MAGIC = 0x30c4;
 
@@ -96,47 +99,189 @@ function formatUsmapType(node) {
   return USMAP_SCALAR_CPP[node.type] || node.type;
 }
 
-/** Parse an uncompressed Unreal .usmap (v1-v4) buffer into structs and enums. */
-export function parseUsmapBuffer(buf) {
+function ensureBytes(buf, offset, count, label) {
+  if (count < 0 || offset < 0 || offset + count > buf.length) {
+    throw new Error(
+      `invalid .usmap file: truncated ${label} (need ${count} bytes at offset ${offset}, have ${Math.max(0, buf.length - offset)})`
+    );
+  }
+}
+
+function decompressZlib(fn, compressed, decompressedSize, methodLabel) {
+  try {
+    const options = decompressedSize > 0 ? { maxOutputLength: decompressedSize } : undefined;
+    return fn(compressed, options);
+  } catch (e) {
+    if (e?.code === 'ERR_BUFFER_TOO_LARGE') {
+      throw new Error(
+        `invalid .usmap file: decompressed size mismatch for ${methodLabel} (header expects ${decompressedSize} bytes, payload expands further)`
+      );
+    }
+    throw new Error(`invalid .usmap file: ${methodLabel} decompression failed: ${e.message}`);
+  }
+}
+
+function decompressOodle(compressed, decompressedSize, oozBin) {
+  if (!oozBin) {
+    throw new Error(
+      'compressed .usmap (method 1, Oodle) requires --ooz-bin <path> (or PALSC_OOZ_BIN)'
+    );
+  }
+  const tempDir = mkdtempSync(path.join(tmpdir(), 'palsc-ooz-'));
+  try {
+    const inputPath = path.join(tempDir, 'input.bin');
+    const outputPath = path.join(tempDir, 'output.bin');
+    const jobPath = path.join(tempDir, 'job.txt');
+    writeFileSync(inputPath, compressed);
+    writeFileSync(jobPath, `FILE ${outputPath}\n0 ${compressed.length} ${decompressedSize}\n`, 'utf8');
+    try {
+      execFileSync(oozBin, [inputPath, jobPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      const stderr = e.stderr ? Buffer.from(e.stderr).toString('utf8').trim() : '';
+      throw new Error(`Oodle decompression via "${oozBin}" failed: ${stderr || e.message}`);
+    }
+    if (!existsSync(outputPath)) {
+      throw new Error(`Oodle decompression via "${oozBin}" did not produce output file`);
+    }
+    return readFileSync(outputPath);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+function decodeUsmapPayload(buf, offset, opts) {
+  ensureBytes(buf, offset, 9, 'compression header');
+  const compression = buf[offset++];
+  const compressedSize = buf.readUInt32LE(offset);
+  offset += 4;
+  const decompressedSize = buf.readUInt32LE(offset);
+  offset += 4;
+
+  if (compression === 0) {
+    let data;
+    if (compressedSize > 0) {
+      ensureBytes(buf, offset, compressedSize, 'uncompressed payload');
+      data = buf.subarray(offset, offset + compressedSize);
+    } else {
+      data = buf.subarray(offset);
+    }
+    if (decompressedSize > 0 && data.length !== decompressedSize) {
+      throw new Error(
+        `invalid .usmap file: decompressed size mismatch (expected ${decompressedSize} bytes, got ${data.length})`
+      );
+    }
+    return { compression, data };
+  }
+
+  if (compression !== 1 && compression !== 2 && compression !== 3) {
+    throw new Error(`unsupported .usmap compression method ${compression}`);
+  }
+  if (compressedSize === 0) {
+    throw new Error(`invalid .usmap file: compressed payload has zero size (method ${compression})`);
+  }
+  ensureBytes(buf, offset, compressedSize, 'compressed payload');
+  const compressed = buf.subarray(offset, offset + compressedSize);
+
+  let data;
+  if (compression === 1) {
+    data = decompressOodle(compressed, decompressedSize, opts.oozBin || process.env.PALSC_OOZ_BIN || null);
+  } else if (compression === 2) {
+    data = decompressZlib(zlib.brotliDecompressSync, compressed, decompressedSize, 'Brotli');
+  } else {
+    if (typeof zlib.zstdDecompressSync !== 'function') {
+      throw new Error(
+        'compressed .usmap (method 3, Zstd) requires Node.js >= 22.15 (or >= 23.8 / >= 24) with built-in zlib.zstdDecompressSync'
+      );
+    }
+    data = decompressZlib(zlib.zstdDecompressSync, compressed, decompressedSize, 'Zstd');
+  }
+
+  if (data.length !== decompressedSize) {
+    throw new Error(
+      `invalid .usmap file: decompressed size mismatch (expected ${decompressedSize} bytes, got ${data.length})`
+    );
+  }
+  return { compression, data };
+}
+
+/**
+ * Parse an Unreal .usmap (v1-v4) buffer into structs and enums.
+ * Supports versioned headers and None (0), Oodle (1, via opts.oozBin or
+ * PALSC_OOZ_BIN), Brotli (2), and Zstd (3, Node 22.15+/23.8+/24+) payloads.
+ */
+export function parseUsmapBuffer(buf, opts = {}) {
   if (!Buffer.isBuffer(buf) || buf.length < 16) throw new Error('invalid .usmap file: buffer too short');
   if (buf.readUInt16LE(0) !== USMAP_MAGIC) throw new Error('not a .usmap file (bad magic)');
   const version = buf[2];
   let o = 3;
   const hasVersioning = buf.readInt32LE(o);
   o += 4;
-  if (hasVersioning) throw new Error('versioned .usmap is not supported');
-  const compression = buf[o++];
-  o += 8; // compressed + decompressed size
-  if (compression !== 0) {
-    throw new Error(`compressed .usmap (method ${compression}) is not supported; decompress first`);
+  let versioning = null;
+  if (hasVersioning !== 0) {
+    ensureBytes(buf, o, 12, 'versioning header');
+    const fileVersionUE4 = buf.readInt32LE(o);
+    o += 4;
+    const fileVersionUE5 = buf.readInt32LE(o);
+    o += 4;
+    const customVersionCount = buf.readUInt32LE(o);
+    o += 4;
+    ensureBytes(buf, o, customVersionCount * 20, 'custom versions');
+    const customVersions = [];
+    for (let i = 0; i < customVersionCount; i++) {
+      const guid = buf.subarray(o, o + 16).toString('hex');
+      const customVersion = buf.readInt32LE(o + 16);
+      o += 20;
+      customVersions.push({ guid, version: customVersion });
+    }
+    ensureBytes(buf, o, 4, 'NetCL');
+    const netCL = buf.readUInt32LE(o);
+    o += 4;
+    versioning = { fileVersionUE4, fileVersionUE5, customVersions, netCL };
   }
+
+  const { compression, data } = decodeUsmapPayload(buf, o, opts);
+  o = 0;
 
   const longName = version >= 2;
   const largeEnums = version >= 3;
-  const rdLen = () => {
-    const v = longName ? buf.readUInt16LE(o) : buf[o];
-    o += longName ? 2 : 1;
-    return v;
-  };
-  const rdStr = (n) => {
-    const s = buf.toString('utf8', o, o + n);
-    o += n;
-    return s;
-  };
-  const rdI32 = () => {
-    const v = buf.readInt32LE(o);
-    o += 4;
-    return v;
+  const rdU8 = () => {
+    ensureBytes(data, o, 1, 'uint8');
+    return data[o++];
   };
   const rdU16 = () => {
-    const v = buf.readUInt16LE(o);
+    ensureBytes(data, o, 2, 'uint16');
+    const v = data.readUInt16LE(o);
     o += 2;
     return v;
   };
+  const rdI32 = () => {
+    ensureBytes(data, o, 4, 'int32');
+    const v = data.readInt32LE(o);
+    o += 4;
+    return v;
+  };
+  const rdU32 = () => {
+    ensureBytes(data, o, 4, 'uint32');
+    const v = data.readUInt32LE(o);
+    o += 4;
+    return v;
+  };
+  const rdI64 = () => {
+    ensureBytes(data, o, 8, 'int64');
+    const v = Number(data.readBigInt64LE(o));
+    o += 8;
+    return v;
+  };
+  const rdLen = () => (longName ? rdU16() : rdU8());
+  const rdStr = (n) => {
+    ensureBytes(data, o, n, 'string');
+    const s = data.toString('utf8', o, o + n);
+    o += n;
+    return s;
+  };
 
   const names = [];
-  const nameCount = buf.readUInt32LE(o);
-  o += 4;
+  const nameCount = rdU32();
   for (let i = 0; i < nameCount; i++) names.push(rdStr(rdLen()));
   const rdName = () => {
     const idx = rdI32();
@@ -144,15 +289,13 @@ export function parseUsmapBuffer(buf) {
   };
 
   const enums = {};
-  const enumCount = buf.readUInt32LE(o);
-  o += 4;
+  const enumCount = rdU32();
   for (let i = 0; i < enumCount; i++) {
     const enumName = rdName();
-    const valCount = largeEnums ? rdU16() : buf[o++];
+    const valCount = largeEnums ? rdU16() : rdU8();
     const entries = {};
     for (let v = 0; v < valCount; v++) {
-      const value = Number(buf.readBigInt64LE(o));
-      o += 8;
+      const value = rdI64();
       const memberName = rdName();
       if (memberName && !/_MAX$/i.test(memberName)) entries[memberName] = value;
     }
@@ -160,7 +303,7 @@ export function parseUsmapBuffer(buf) {
   }
 
   const rdType = () => {
-    const type = USMAP_PROPERTY_TYPES[buf[o++]] || 'UnknownProperty';
+    const type = USMAP_PROPERTY_TYPES[rdU8()] || 'UnknownProperty';
     const node = { type };
     if (type === 'EnumProperty') {
       node.inner = rdType();
@@ -177,8 +320,7 @@ export function parseUsmapBuffer(buf) {
   };
 
   const rawStructs = new Map();
-  const structCount = buf.readUInt32LE(o);
-  o += 4;
+  const structCount = rdU32();
   for (let i = 0; i < structCount; i++) {
     const name = rdName();
     const superName = rdName();
@@ -187,7 +329,7 @@ export function parseUsmapBuffer(buf) {
     const props = [];
     for (let p = 0; p < serializable; p++) {
       const index = rdU16();
-      const arraySize = buf[o++];
+      const arraySize = rdU8();
       const propName = rdName();
       const typeNode = rdType();
       props.push({ index, arraySize, name: propName, type: formatUsmapType(typeNode) });
@@ -218,7 +360,13 @@ export function parseUsmapBuffer(buf) {
     if (Object.keys(fields).length > 0) structs[name] = fields;
   }
 
-  return { usmapVersion: version, structs, enums };
+  return {
+    usmapVersion: version,
+    compression,
+    ...(versioning ? { versioning } : {}),
+    structs,
+    enums,
+  };
 }
 
 function collectFilesRecursive(target, predicate) {
@@ -456,7 +604,7 @@ export function loadSnapshot(targetPath, opts = {}) {
 
   if (st.isFile() && targetPath.toLowerCase().endsWith('.usmap')) {
     sourceKind = 'usmap';
-    const parsed = parseUsmapBuffer(readFileSync(targetPath));
+    const parsed = parseUsmapBuffer(readFileSync(targetPath), { oozBin: opts.oozBin });
     structs = parsed.structs;
     enums = parsed.enums;
     usmapVersion = parsed.usmapVersion;

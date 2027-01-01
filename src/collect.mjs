@@ -8,7 +8,7 @@ import {
   jsonDeepEqual,
   tableNameFromFilename,
 } from './validate.mjs';
-import { applySubmission } from './indexes.mjs';
+import { applySubmission, cmpVersions } from './indexes.mjs';
 import { convertRawToRegistry } from './convert.mjs';
 import { GitHubApi, resolveToken, gitBlobSha, decodeContent } from './github.mjs';
 import { loadSnapshot, diffSnapshots, buildHubPrPayload } from './snapshot.mjs';
@@ -76,15 +76,7 @@ async function resolveRegistry(api, defaultBranch, pathOverride) {
   const versionDirs = top
     .filter((e) => e.type === 'dir' && /^v\d+(?:\.\d+)*$/.test(e.name))
     .map((e) => e.name)
-    .sort((a, b) => {
-      const pa = a.slice(1).split('.').map(Number);
-      const pb = b.slice(1).split('.').map(Number);
-      for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-        const d = (pa[i] ?? 0) - (pb[i] ?? 0);
-        if (d) return d;
-      }
-      return 0;
-    });
+    .sort((a, b) => cmpVersions(a.slice(1), b.slice(1)));
   if (versionDirs.length > 0) {
     const dirName = versionDirs[versionDirs.length - 1];
     const listing = await api.get(api.repoPath(`/contents/schemas/${dirName}?ref=${defaultBranch}`), { allow404: true });
@@ -360,6 +352,7 @@ export async function snapshotDiff(opts) {
       manifest: opts.fromManifest,
       ue4ssVersion: opts.ue4ssVersion,
       tableMap: opts.tableMap,
+      oozBin: opts.oozBin,
     });
     toSnap = loadSnapshot(opts.to, {
       buildid: opts.toBuildid,
@@ -367,6 +360,7 @@ export async function snapshotDiff(opts) {
       manifest: opts.toManifest,
       ue4ssVersion: opts.ue4ssVersion,
       tableMap: opts.tableMap,
+      oozBin: opts.oozBin,
     });
   } catch (e) {
     console.error(`error: ${e.message}`);

@@ -9,7 +9,7 @@ const USAGE = `palsc ${pkg.version} — submit PalSchema Schema Generator output
 Usage:
   palsc collect --dir <path> [--submit] [--repo <owner/repo>] [--token <github-token>] [--path <schemas/vX.Y>]
   palsc validate --dir <path>
-  palsc snapshot-diff --from <path> --to <path> [--from-buildid <id>] [--to-buildid <id>] [--out <dir>] [--json] [--submit]
+  palsc snapshot-diff --from <path> --to <path> [--from-buildid <id>] [--to-buildid <id>] [--ooz-bin <path>] [--out <dir>] [--json] [--submit]
   palsc --help | --version
 
 Commands:
@@ -33,6 +33,8 @@ Options:
   --to-manifest <acf>     Steam appmanifest_1623730.acf for the target buildid.
   --ue4ss-version <ver>   UE4SS version tag recorded in snapshots (default: 4.0.0).
   --table-map <file>      JSON mapping DT_* tables to row structs (or hub structs JSON).
+  --ooz-bin <path>        Path to ooz-decompress binary for Oodle-compressed .usmap files
+                          (falls back to PALSC_OOZ_BIN).
   --out <dir>             Write atomic palschema-hub payload files locally (no network).
   --json                  Print machine-readable JSON summary for snapshot-diff.
   --force                 Submit even when snapshot-diff finds zero schema changes.
@@ -68,6 +70,7 @@ function parseArgs(argv) {
       case '--to-manifest':
       case '--ue4ss-version':
       case '--table-map':
+      case '--ooz-bin':
       case '--out': {
         const v = argv[++i];
         if (v === undefined || v.startsWith('--')) throw new Error(`${a} requires a value`);
@@ -134,6 +137,7 @@ async function main() {
       toManifest: opts.toManifest,
       ue4ssVersion: opts.ue4ssVersion || '4.0.0',
       tableMap: opts.tableMap,
+      oozBin: opts.oozBin,
       out: opts.out,
       json: !!opts.json,
       force: !!opts.force,
