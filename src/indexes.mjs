@@ -34,11 +34,11 @@ export function cmpVersions(a, b) {
 
 function findExistingNote(tables, version, table) {
   const current = tables[version]?.[table]?.note;
-  if (current !== undefined) return structuredClone(current);
+  if (current) return structuredClone(current);
   const otherVersions = Object.keys(tables).filter((v) => v !== version).sort(cmpVersions).reverse();
   for (const v of otherVersions) {
     const note = tables[v]?.[table]?.note;
-    if (note !== undefined) return structuredClone(note);
+    if (note) return structuredClone(note);
   }
   return undefined;
 }

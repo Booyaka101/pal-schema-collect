@@ -676,6 +676,10 @@ console.log('unit: snapshot-diff (UE4SS 4.0.0 headers, .usmap, Steam buildid, at
       const zstdBuf = buildSyntheticUsmap({ ...v2Schema, versioning: sampleVersioning, compression: 3 });
       const parsedZstd = parseUsmapBuffer(zstdBuf);
       check('.usmap v4 versioned + Zstd decodes cleanly', parsedZstd.compression === 3 && parsedZstd.structs.PalItemData?.Price === 'float' && parsedZstd.enums.EPalRarity?.Mythic === 2, JSON.stringify(parsedZstd));
+      const zstdPayload = zlib.zstdCompressSync(buildSyntheticUsmap(v2Schema).subarray(16));
+      const zstdBadSize = buildSyntheticUsmap({ ...v2Schema, compression: 3, compressedPayload: zstdPayload, compressedSize: zstdPayload.length, decompressedSize: 12 });
+      const zstdErr = expectThrows(() => parseUsmapBuffer(zstdBadSize), /decompressed size mismatch/i);
+      check('.usmap v4 Zstd rejects decompressedSize smaller than actual output', zstdErr.ok, zstdErr.msg);
     } else {
       const zstdStub = buildSyntheticUsmap({ ...v2Schema, compression: 3, compressedPayload: Buffer.from('stub'), compressedSize: 4, decompressedSize: 16 });
       const err = expectThrows(() => parseUsmapBuffer(zstdStub), /22\.15|zstdDecompressSync/);
@@ -715,6 +719,11 @@ console.log('unit: snapshot-diff (UE4SS 4.0.0 headers, .usmap, Steam buildid, at
       const badOoz = path.join(work, 'missing-ooz-bin');
       err = expectThrows(() => parseUsmapBuffer(oodleStub, { oozBin: badOoz }), /missing-ooz-bin/);
       check('.usmap Oodle method 1 reports failing --ooz-bin path', err.ok, err.msg);
+
+      process.env.PALSC_OOZ_BIN = badOoz;
+      err = expectThrows(() => parseUsmapBuffer(oodleStub), /missing-ooz-bin/);
+      check('.usmap Oodle method 1 reads PALSC_OOZ_BIN env fallback', err.ok, err.msg);
+      delete process.env.PALSC_OOZ_BIN;
 
       if (process.platform !== 'win32') {
         const mockOoz = path.join(work, 'mock-ooz');
