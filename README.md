@@ -10,10 +10,10 @@
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg">
     <img alt="Install on npm" src=".github/assets/btn-1-dark.svg" height="34">
   </picture></a>&nbsp;
-  <a href="https://github.com/Booyaka101/pal-schema-collect/releases/tag/v0.3.1"><picture>
+  <a href="https://github.com/Booyaka101/pal-schema-collect/releases/tag/v0.4.0"><picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg">
-    <img alt="Release v0.3.1" src=".github/assets/btn-2-dark.svg" height="34">
+    <img alt="Release v0.4.0" src=".github/assets/btn-2-dark.svg" height="34">
   </picture></a>&nbsp;
   <a href="https://github.com/Booyaka101/palschema-hub"><picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg">
@@ -65,13 +65,13 @@ Installed globally (`npm i -g pal-schema-collect`), the command is `palsc`.
 ```bash
 palsc collect --dir <path> [--submit] [--repo owner/repo] [--token <gh-token>] [--path schemas/vX.Y]
 palsc validate --dir <path>
-palsc snapshot-diff --from <path> --to <path> [--from-buildid <id>] [--to-buildid <id>] [--out <dir>] [--json] [--submit]
+palsc snapshot-diff --from <path> --to <path> [--from-buildid <id>] [--to-buildid <id>] [--ooz-bin <path>] [--out <dir>] [--json] [--submit]
 ```
 
 From a checkout:
 
 ```bash
-npm test                                  # offline suite: 83 checks, no network (dead-port API + mock GitHub API, incl. fork flow)
+npm test                                  # offline suite: 104 checks on Win/Node 22, no network (dead-port API + mock GitHub API, incl. fork flow)
 node bin/palsc.mjs validate --dir test/fixtures/valid
 node bin/palsc.mjs collect  --dir test-schemas            # live dry run against the registry
 node bin/palsc.mjs collect  --dir test-schemas --submit   # opens the PR
@@ -117,7 +117,7 @@ When `palsc` reads a generator raw file like `test/fixtures/generator-output/raw
 ```diff
 + "$schema": "http://json-schema.org/draft-07/schema#",
 + "title": "DT_RawFixture",
-+ "$comment": "palschema-hub | table=DT_RawFixture | source=palschema-schema-generator | converted-by=palsc v0.3.1",
++ "$comment": "palschema-hub | table=DT_RawFixture | source=palschema-schema-generator | converted-by=palsc v0.4.0",
   "type": "object",
 - "additionalProperties": { "type": "object", "properties": {
 + "properties": {
@@ -133,7 +133,7 @@ When `palsc` reads a generator raw file like `test/fixtures/generator-output/raw
 
 ### Cross-build snapshot diffs (`palsc snapshot-diff`)
 
-`palsc snapshot-diff` ingests two snapshots (UE4SS 4.0.0 C++ Header Dumps, uncompressed `.usmap` v1-v4 binaries, `palschema-hub` struct JSON files, or `DT_*.schema.json` folders), pins them to Steam `buildid` (via `--from-buildid` / `--to-buildid` or automatic `appmanifest_1623730.acf` lookup), computes structured struct, property, enum, and DataTable deltas (with conservative high/medium rename detection), and emits an atomic PR-ready payload for `palschema-hub`:
+`palsc snapshot-diff` ingests two snapshots (UE4SS 4.0.0 C++ Header Dumps, uncompressed, compressed [Brotli, Zstd on Node 22.15+/23.8+/24+, or Oodle via `--ooz-bin` / `PALSC_OOZ_BIN`], and versioned `.usmap` v1-v4 binaries, `palschema-hub` struct JSON files, or `DT_*.schema.json` folders), pins them to Steam `buildid` (via `--from-buildid` / `--to-buildid` or automatic `appmanifest_1623730.acf` lookup), computes structured struct, property, enum, and DataTable deltas (with conservative high/medium rename detection), and emits an atomic PR-ready payload for `palschema-hub`:
 
 - `structs/<to>.json`
 - `diffs/<from>..<to>.json`
@@ -155,7 +155,7 @@ Run locally with `--out <dir>` and/or `--json` (zero network access), or pass `-
   <img alt="pal-schema-collect measured telemetry" src=".github/assets/metrics-dark.svg" width="100%">
 </picture>
 
-Measured offline via `npm test` (`83 passed, 0 failed`, zero runtime dependencies): validation/convert/index unit tests (28), `snapshot-diff` header/`.usmap`/PR tests (22), mock GitHub API submit/fork flows (20), CLI exit-code checks (10), and hub validator tests (3).
+Measured offline via `npm test` (`104 passed, 0 failed` on Windows / Node 22, `105` on POSIX with the mock `ooz-decompress` executable, zero runtime dependencies): validation/convert/index unit tests (34), `snapshot-diff` header/`.usmap`/PR tests (37 on Windows / Node 22), mock GitHub API submit/fork flows (20), CLI exit-code checks (10), and hub validator tests (3).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg">
@@ -180,6 +180,7 @@ Measured offline via `npm test` (`83 passed, 0 failed`, zero runtime dependencie
 | `--to-manifest <acf>` | Steam `appmanifest_1623730.acf` for the target `buildid`. |
 | `--ue4ss-version <ver>` | UE4SS version tag recorded in snapshots (default: `4.0.0`). |
 | `--table-map <file>` | JSON mapping `DT_*` tables to row structs (or hub structs JSON). |
+| `--ooz-bin <path>` | Path to `ooz-decompress` binary for Oodle-compressed `.usmap` files (falls back to `PALSC_OOZ_BIN`). |
 | `--out <dir>` | Write atomic `palschema-hub` payload files locally (no network). |
 | `--json` | Print machine-readable JSON summary for `snapshot-diff`. |
 | `--force` | Submit even when `snapshot-diff` finds zero schema changes. |
@@ -188,7 +189,7 @@ Measured offline via `npm test` (`83 passed, 0 failed`, zero runtime dependencie
 | `--token <token>` | GitHub token. Falls back to `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth token`. |
 | `--path <path>` | Registry folder inside the repo. Default: auto-detect latest `schemas/v*` folder (falls back to `schemas/`). |
 | `--help`, `-h` | Show usage help. |
-| `--version`, `-V` | Print package version (`0.3.1`). |
+| `--version`, `-V` | Print package version (`0.4.0`). |
 
 </details>
 
@@ -201,12 +202,14 @@ Measured offline via `npm test` (`83 passed, 0 failed`, zero runtime dependencie
 
 `scripts/push-hub-ci.mjs` re-opens that CI PR against any fork (`node scripts/push-hub-ci.mjs owner/repo`).
 
-### Keeping `items.json` fresh (hub-side, not the CLI)
+### Keeping `items.json` and registry versions watched (hub-side, not the CLI)
 
-The hub also publishes `items.json`, per-item **values** for `DT_ItemDataTable` (shown by `items.html`). This is item *data*, not schema, and comes from an external upstream (the paldex DataTable dump) via the hub's `scripts/build-items.mjs`. `palsc` cannot produce it: the CLI's inputs are Schema Generator *schema* files (field names/types), which carry no row values. So it is refreshed on a schedule instead:
+The hub also publishes `items.json`, per-item **values** for `DT_ItemDataTable` (shown by `items.html`). This is item *data*, not schema, so `palsc` cannot produce it from Schema Generator field definitions. `palschema-hub`'s live `.github/workflows/refresh-items.yml` replaced the original weekly `build-items.mjs` refresh (the upstream `blaynem/paldex` dump froze at Jan 2024) with a daily (`06:00 UTC` + `workflow_dispatch`) currency watch that:
 
-- `hub/.github/workflows/refresh-items.yml`: weekly (+ manual `workflow_dispatch`) runs `build-items.mjs` and opens a PR **only when the item data actually changed** (the `generatedAt` timestamp alone does not count). Merging redeploys via the hub's `pages.yml`.
-- `scripts/push-hub-items-refresh.mjs` installs that workflow into the hub (`node scripts/push-hub-items-refresh.mjs owner/repo`; merged as [PR #4](https://github.com/Booyaka101/palschema-hub/pull/4)). One-time repo setting: enable *Settings -> Actions -> General -> Allow GitHub Actions to create and approve pull requests*.
+- compares the upstream `blaynem/paldex` `DT_ItemDataTable.json` commit SHA against `items.json._provenance.sourceCommit` and opens an issue only if it changed or returned 404;
+- runs `scripts/check-currency.mjs` against the live Steam news API and `localcc/PalworldModdingKit` commits.
+
+The copy under `hub/.github/workflows/refresh-items.yml` and `scripts/push-hub-items-refresh.mjs` remain here only as the original template installed in [palschema-hub PR #4](https://github.com/Booyaka101/palschema-hub/pull/4).
 
 </details>
 
