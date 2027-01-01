@@ -2,7 +2,7 @@
   "title": "pal-schema-collect",
   "repo_slug": "pal-schema-collect",
   "category": "CLI / SCHEMA",
-  "meta_right": "v0.3.1 · NODE 18+ · MIT",
+  "meta_right": "v0.4.0 · NODE 18+ · MIT",
   "tagline": "Validates PalSchema Schema Generator output and submits it to palschema-hub as an automated GitHub PR.",
   "schematic": "radar",
   "status": "ok",
@@ -14,7 +14,7 @@
   ],
   "buttons": [
     {"label": "INSTALL ON NPM", "primary": true},
-    {"label": "RELEASE V0.3.1"},
+    {"label": "RELEASE V0.4.0"},
     {"label": "PALSCHEMA-HUB"}
   ],
   "pipeline": [
